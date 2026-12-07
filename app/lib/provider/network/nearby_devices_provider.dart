@@ -10,6 +10,29 @@ import 'package:localsend_isolates/model/device.dart';
 import 'package:localsend_isolates/model/discovery_event.dart';
 import 'package:refena_flutter/refena_flutter.dart';
 
+/// Liste des sous-réseaux (réseau principal + 6 VLANs) à scanner (format "X.X.X")
+const List<String> _extraVlanSubnets = [
+  '192.168.0',
+  '192.168.10',
+  '192.168.20',
+  '192.168.30',
+  '192.168.40',
+  '192.168.50',
+  '192.168.60',
+];
+
+/// Construit la liste complète des interfaces (locales + VLANs virtuels) sans doublons
+List<String> _mergeWithVlanInterfaces(List<String> localInterfaces) {
+  final merged = <String>{...localInterfaces};
+  for (final subnet in _extraVlanSubnets) {
+    // Ajoute une IP fictive (.1) uniquement si l'appareil n'est pas déjà sur ce sous-réseau
+    if (!localInterfaces.any((ip) => ip.startsWith('$subnet.'))) {
+      merged.add('$subnet.1');
+    }
+  }
+  return merged.toList();
+}
+
 /// This provider is responsible for:
 /// - Scanning the network for other LocalSend instances
 /// - Keeping track of all found devices (they are only stored in RAM)
@@ -159,8 +182,8 @@ class StartMulticastScan extends ReduxAction<NearbyDevicesService, NearbyDevices
   }
 }
 
-/// Scans one particular subnet with traditional HTTP/TCP discovery.
-/// This method awaits until the scan is finished.
+/// Scans one particular subnet + all configured VLAN subnets in parallel.
+/// This method awaits until all scans are finished.
 class StartLegacyScan extends AsyncReduxAction<NearbyDevicesService, NearbyDevicesState> {
   final int port;
   final String localIp;
@@ -174,35 +197,40 @@ class StartLegacyScan extends AsyncReduxAction<NearbyDevicesService, NearbyDevic
 
   @override
   Future<NearbyDevicesState> reduce() async {
-    if (state.runningIps.contains(localIp)) {
-      // already running for the same localIp
+    final targetIps = _mergeWithVlanInterfaces([localIp])
+        .where((ip) => !state.runningIps.contains(ip))
+        .toList();
+
+    if (targetIps.isEmpty) {
       await Future.microtask(() {});
       return state;
     }
 
-    dispatch(_SetRunningIpsAction({...state.runningIps, localIp}));
+    dispatch(_SetRunningIpsAction({...state.runningIps, ...targetIps}));
 
     // The found devices arrive on the [StartDiscoveryListener] stream;
-    // this stream only signals when the scan is finished.
-    await external(notifier._isolateController)
-        .dispatchTakeResult(
-          IsolateDiscoverySubnetScanAction(
-            networkInterface: localIp,
-            port: port,
-            https: https,
-          ),
-        )
-        .drain<void>();
+    // this stream only signals when all scans are finished.
+    await Future.wait(
+      targetIps.map(
+        (targetIp) => external(notifier._isolateController)
+            .dispatchTakeResult(
+              IsolateDiscoverySubnetScanAction(
+                networkInterface: targetIp,
+                port: port,
+                https: https,
+              ),
+            )
+            .drain<void>(),
+      ),
+    );
 
     return state.copyWith(
-      runningIps: state.runningIps.where((ip) => ip != localIp).toSet(),
+      runningIps: state.runningIps.where((ip) => !targetIps.contains(ip)).toSet(),
     );
   }
 }
 
-/// Discovers devices in stages, cheapest first: multicast announcement and
-/// favorite probes right away, a subnet scan of [interfaces] only when
-/// nothing was confirmed within the grace period.
+/// Discovers devices in stages across local interfaces and configured VLANs.
 /// This method awaits until every stage is finished.
 class StartStagedScan extends AsyncReduxAction<NearbyDevicesService, NearbyDevicesState> {
   final List<FavoriteDevice> favorites;
@@ -223,13 +251,15 @@ class StartStagedScan extends AsyncReduxAction<NearbyDevicesService, NearbyDevic
   Future<NearbyDevicesState> reduce() async {
     dispatch(_SetRunningFavoriteScanAction(true));
 
+    final allInterfaces = _mergeWithVlanInterfaces(interfaces);
+
     // The found devices arrive on the [StartDiscoveryListener] stream;
     // this stream only signals when every stage has finished.
     await external(notifier._isolateController)
         .dispatchTakeResult(
           IsolateDiscoveryStagedScanAction(
             favorites: favorites.map((e) => (e.ip, e.port)).toList(),
-            networkInterfaces: interfaces,
+            networkInterfaces: allInterfaces,
             port: port,
             https: https,
             grace: grace,
