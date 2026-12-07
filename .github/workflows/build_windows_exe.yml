@@ -60,8 +60,14 @@ jobs:
           Copy-Item -Path "support\build\windows\x64\*" -Destination "${{ runner.temp }}\inno" -Recurse
           New-Item -ItemType Directory -Force -Path "${{ runner.temp }}\inno-result" | Out-Null
 
+      - name: Prepare dummy sign tool for Inno Setup
+        run: |
+          $dir = "${{ runner.temp }}\dummy-sign"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Set-Content "$dir\sign.cmd" -Encoding ascii -Value "@echo off`r`nexit /b 0"
+
       - name: Compile installer (unsigned)
-        run: iscc "/DPayloadDir=${{ runner.temp }}\inno" "/DResultDir=${{ runner.temp }}\inno-result" support\scripts\compile_windows_exe-inno.iss
+        run: iscc "/SMySignTool=${{ runner.temp }}\dummy-sign\sign.cmd `$f" "/DPayloadDir=${{ runner.temp }}\inno" "/DResultDir=${{ runner.temp }}\inno-result" support\scripts\compile_windows_exe-inno.iss
 
       - name: Rename installer
         run: Rename-Item -Path "${{ runner.temp }}\inno-result\localsend.exe" -NewName "LocalSend-${{ needs.build.outputs.version }}-windows-x86-64.exe"
